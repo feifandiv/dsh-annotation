@@ -23,7 +23,7 @@ flowchart LR
 | --- | --- |
 | Select text | The comment box appears next to the selection and gets focus |
 | Type + `Enter` | Confirms the annotation; it is collected into the "N notes" card above the composer |
-| `Cmd/Ctrl + Enter` | Confirms and immediately sends **all pending** annotations to the AI (works inside the comment box or while no input is focused) |
+| `Cmd/Ctrl + Enter` | Confirms and immediately sends **all pending** annotations to the AI (works from the reply, the composer, or an empty input) |
 | `Shift + Enter` | Newline inside the comment |
 | `Cmd/Ctrl + C` with no text selected in the comment box | Copies the passage that opened the box (focusing the box collapses the document selection) |
 | `Esc` | Cancels the comment box |
@@ -88,7 +88,7 @@ Unsupported surfaces are limited by how the host renders them or by cross-origin
   - `conversation.composer.dock` — the send bridge that folds annotations into a typed message.
 - **Highlights use the CSS Custom Highlight API** (`::highlight()` + `CSS.highlights`), so React-owned text is never mutated and streaming/folding cannot conflict.
 - **Quote anchoring** — each segment stores `exact/prefix/suffix/start`; re-renders resolve it with context scoring. Chat rows are addressed by `data-chat-anchor-key` inside `[data-conversation-session]`; sidebar documents by `data-textpreview-url` / resource address.
-- **Sending** uses `sessions.scope(sessionId).conversation.send(text)` to deliver the batch as one user message.
+- **Sending** prefers the composer: the prompt is merged into the draft and the host's own send button is clicked, so the host keeps its queue/steer decision and composer attachments ride along; only when no composer is mounted does it fall back to `sessions.scope(sessionId).conversation.send(text)`.
 - **Numbering** — only visible annotations are numbered: chat annotations of the active session plus annotations in the documents currently open, in creation order from 01. Other sessions, unopened documents and sent rows take no number, so a send resets the sequence to 01.
 - **HTML previews** register the `@fanfan4589/dsh-annotation/html` document implementation (`priority: 'extension'`, above the builtin HTML renderer). A bridge script inside the frame owns selection extraction, quote re-anchoring, CSS Highlight painting, numbered pins, hit testing and jump; it talks to the parent runtime over `postMessage`. The parent stores only `exact/prefix/suffix/start` and never touches the frame document. Relative `<script src>` and `<link rel=stylesheet>` references are read under the file's own session authority and inlined as data URLs so a local report keeps its styling.
 - **Sent cleanup** — a successful send removes the batch immediately; `cleanupSentAnnotations` prunes legacy leftovers on load.
@@ -110,7 +110,9 @@ Uninstall through Plugin Manager; annotations stay in `localStorage`.
 
 ```bash
 node build.mjs                 # generate client.js
-node --test test/core.test.mjs # 24 pure-logic tests
+node --test test/core.test.mjs # 31 pure-logic tests
+node --test test/editor.test.mjs # editor footer dispatch + bundle guard
+node --test test/send.test.mjs # composer merge route + key decision guard
 node test/smoke.mjs            # bundle load + slot registration + component render smoke test
 node --test test/html.test.mjs # HTML address, asset inlining and bridge serialization
 node tools/validate.mjs        # manifest/locale/icon/bundle validation

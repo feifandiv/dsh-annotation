@@ -508,3 +508,108 @@ export function annoExportPayload(list, meta) {
     annotations: annoNormalizeList(list),
   };
 }
+
+/** The two actions the note editor's footer carries, as `data-anno-action` values. */
+export const ANNO_EDITOR_ACTIONS = Object.freeze(['close', 'delete']);
+
+/**
+ * Which editor action a click carries, or null.
+ *
+ * Pure so it can be tested without a DOM: the caller passes whatever
+ * `event.target` was, and a non-Element (or an element outside a button with a
+ * known action) yields null. The card's own click shield keeps the host's
+ * delegated React handler from ever seeing these clicks, so this dispatch is
+ * the only path the footer buttons have.
+ */
+export function annoEditorActionOf(target) {
+  if (target === null || typeof target !== 'object') return null;
+  const closest = typeof target.closest === 'function' ? target.closest : null;
+  if (closest === null) return null;
+  const button = closest.call(target, 'button[data-anno-action]');
+  if (button === null || button === undefined || typeof button.getAttribute !== 'function') return null;
+  const action = button.getAttribute('data-anno-action');
+  return ANNO_EDITOR_ACTIONS.includes(action) ? action : null;
+}
+
+/**
+ * Merge the annotation prompt into a composer draft exactly once.
+ *
+ * A retry must not stack the prompt: if the draft already ends with it, the
+ * draft is returned unchanged. Trailing whitespace on the user's draft is
+ * dropped before the blank-line separator.
+ */
+export function annoMergeDraft(current, prompt) {
+  const base = typeof current === 'string' ? current : '';
+  const add = typeof prompt === 'string' ? prompt : '';
+  if (add === '') return base;
+  const trimmed = base.trim() === '' ? '' : base.replace(/\s+$/, '');
+  if (trimmed === '') return add;
+  if (trimmed === add || trimmed.endsWith('\n\n' + add)) return trimmed;
+  return trimmed + '\n\n' + add;
+}
+
+/**
+ * Whether the host took a merged submission.
+ *
+ * Success is a transition, not an absolute state: a composer that was already
+ * sending before we clicked must not be mistaken for ours. `before` and
+ * `after` are the composer's `{ draft, phase }` snapshots.
+ */
+export function annoComposerTookSubmission(before, after) {
+  if (after === null || after === undefined) return false;
+  const draft = typeof after.draft === 'string' ? after.draft : '';
+  if (draft.trim() === '') return true;
+  const beforePhase = before && typeof before.phase === 'string' ? before.phase : 'plain';
+  if (beforePhase === 'sending' || beforePhase === 'submitting') return false;
+  const afterPhase = typeof after.phase === 'string' ? after.phase : '';
+  return afterPhase === 'sending' || afterPhase === 'submitting';
+}
+
+/**
+ * What a Cmd/Ctrl+Enter keydown should do for annotation sending.
+ *
+ * The plugin owns the gesture whenever annotations are pending and the key is
+ * not aimed at its own UI (the note editor or the comment box handle their own
+ * keys). Otherwise the host keeps its native steer.
+ */
+export function annoSendAllKeyAction(input) {
+  const ev = input || {};
+  if (ev.isComposing || ev.keyCode === 229) return 'pass';
+  if (ev.key !== 'Enter' || (!ev.metaKey && !ev.ctrlKey) || ev.shiftKey || ev.altKey) return 'pass';
+  if (ev.inAnnotationUi || ev.editorOpen) return 'pass';
+  if (!(typeof ev.pendingCount === 'number' && ev.pendingCount > 0)) return 'pass';
+  return 'send-all';
+}
+
+/**
+ * Whether the composer can accept a send-all merge right now.
+ *
+ * A slash command, an open command menu or a pending approval belongs to the
+ * host; merging the annotation prompt into it would corrupt the command.
+ */
+export function annoComposerAcceptsSendAll(input) {
+  const ev = input || {};
+  if (ev.pendingInteraction) return false;
+  if (ev.commandOpen) return false;
+  return !(typeof ev.draft === 'string' && ev.draft.trimStart().startsWith('/'));
+}
+
+/**
+ * The host's primary SEND button among `buttons`, or null.
+ *
+ * The host renders Stop either as an independent `_primary` button or as the
+ * single primary action while the composer is empty. Stop draws a square
+ * (`<rect>`); Send, Retry and the sending spinner draw paths. Excluding the
+ * square keeps a click from aborting the run, and requiring `aria-busy`
+ * (present on the send action, with "false" when idle) avoids guessing.
+ */
+export function annoPickSendButton(buttons) {
+  for (const candidate of buttons || []) {
+    if (!candidate) continue;
+    const className = typeof candidate.className === 'string' ? candidate.className : '';
+    if (!/(?:^|\s)\S*_primary(?:\s|$)/.test(className)) continue;
+    if (typeof candidate.querySelector === 'function' && candidate.querySelector('svg rect') !== null) continue;
+    if (typeof candidate.hasAttribute === 'function' && candidate.hasAttribute('aria-busy')) return candidate;
+  }
+  return null;
+}

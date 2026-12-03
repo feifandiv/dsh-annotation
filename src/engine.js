@@ -1401,6 +1401,8 @@ function annoCreateRuntime(ctx) {
       runtime.notify();
     },
     setEditor(editor) {
+      const before = runtime.state.editor;
+      if (before === editor || (before !== null && editor !== null && before.id === editor.id)) return;
       runtime.state.editor = editor;
       runtime.notify();
     },
@@ -1431,6 +1433,16 @@ function annoCreateRuntime(ctx) {
         docPaths: docs.map((entry) => entry.path).filter(Boolean),
       });
     },
+    /**
+     * Send every pending annotation to the agent.
+     *
+     * Preferred route: hand the prompt to the composer bridge (`composerSubmit`,
+     * installed by `AnnoSendBridge` while a composer is mounted). The bridge
+     * merges the prompt into the draft and lets the host submit it, so composer
+     * attachments ride along and the host keeps its own queue/steer decision.
+     * The direct `conversation.send` route stays as a fallback for when no
+     * composer is mounted (for example a document-only view).
+     */
     sendPendingAnnotations() {
       const pending = runtime.pendingAnnotations();
       if (pending.length === 0) {
@@ -1443,11 +1455,30 @@ function annoCreateRuntime(ctx) {
       runtime.setEditor(null);
       runtime.setToolbar(null);
       const conversation = annoConversationFor(runtime, runtime.state.currentSessionId);
-      if (conversation === null) {
+      const composer = typeof runtime.composerSubmit === 'function' ? runtime.composerSubmit : null;
+      if (conversation === null && composer === null) {
         runtime.setNotice('unavailable');
         return false;
       }
+      if (typeof runtime.composerBusy === 'function' && runtime.composerBusy() === true) {
+        return false;
+      }
       runtime.setNotice('sending');
+      if (composer !== null) {
+        Promise.resolve()
+          .then(() => composer(text))
+          .then((ok) => {
+            if (ok !== true) {
+              runtime.setNotice('failed');
+              return;
+            }
+            runtime.store.removeMany(ids);
+            runtime.repaint();
+            runtime.setNotice('sent');
+          })
+          .catch(() => runtime.setNotice('failed'));
+        return true;
+      }
       Promise.resolve()
         .then(() => conversation.send(text))
         .then(() => {
@@ -1546,6 +1577,7 @@ function annoCreateRuntime(ctx) {
       runtime.schedulePins();
     },
     removeAnnotation(id) {
+      if (runtime.store.find(id) === null) return;
       runtime.store.remove(id);
       if (runtime.state.editor && runtime.state.editor.id === id) runtime.setEditor(null);
       runtime.repaint();
@@ -1981,12 +2013,29 @@ function annoAttachEngine(runtime) {
   };
 
   const onKeyDown = (event) => {
-    if (event.isComposing || event.keyCode === 229) return;
+    if (event.repeat || event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       const target = event.target;
-      if (target instanceof Element && target.closest('[data-dsh-anno-ui], input, textarea, select, [contenteditable="true"], [role="textbox"]')) return;
-      if (runtime.state.editor !== null) return;
-      if (runtime.pendingAnnotations().length === 0) return;
+      const pendingCount = runtime.pendingAnnotations().length;
+      const action = annoSendAllKeyAction({
+        key: event.key,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        isComposing: event.isComposing,
+        keyCode: event.keyCode,
+        inAnnotationUi: target instanceof Element && target.closest('[data-dsh-anno-ui]') !== null,
+        editorOpen: runtime.state.editor !== null,
+        pendingCount: pendingCount,
+      });
+      if (action !== 'send-all') return;
+      if (
+        typeof runtime.composerAcceptsSendAll === 'function' &&
+        runtime.composerAcceptsSendAll() === false
+      ) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       runtime.sendPendingAnnotations();

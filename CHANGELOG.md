@@ -4,6 +4,33 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims
 to follow [Semantic Versioning](https://semver.org/).
 
+## [2.6.4] - 2026-12-03
+
+### Fixed
+- Sending annotations now goes through the composer: the prompt is merged into
+  the draft and the host's own send button is clicked, so composer attachments
+  (images, files) ride along and the host keeps its queue/steer decision. The
+  "Send all" button used to call `conversation.send` directly, which dropped
+  attachments and always queued.
+- The merge bridge waits for an in-flight attachment upload and for the send
+  button to become usable. It never clicks the independent stop button, which
+  shares the `_primary` class with the send button. Success is judged as a
+  transition (draft cleared, or a plain composer entering a sending phase), so
+  an in-flight steer is not mistaken for our own submission; a failed merge
+  restores the original draft and a retry does not append the prompt twice.
+- `Cmd/Ctrl+Enter` now sends all pending annotations even when focus is in the
+  composer input and the draft is empty. With no pending annotations the gesture
+  still falls through to the host (native steer), and the note editor's own keys
+  are untouched.
+- The note editor's "Close" and "Delete annotation" buttons now work: the dialog
+  keeps its click shield but dispatches the two actions natively, so the host's
+  delegated React handler is not needed. Esc, Enter and the scrim still close.
+
+### Notes
+- Thanks to @log-li for the reference implementations in #3, #4 and #5.
+- 2.6.2 and 2.6.3 were reference builds in @log-li's fork; 2.6.4 is the
+  upstream release that contains both changes.
+
 ## [2.6.1] - 2026-11-26
 
 ### Fixed

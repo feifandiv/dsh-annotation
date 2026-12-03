@@ -7,25 +7,32 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ANNO_COLORS,
+  ANNO_EDITOR_ACTIONS,
   ANNO_MAX_QUOTE,
   ANNO_STORAGE_KEY,
   annoAnnotationText,
   annoBuildSegment,
+  annoBuildAgentPrompt,
+  annoComposerAcceptsSendAll,
+  annoComposerTookSubmission,
+  annoEditorActionOf,
   annoExportPayload,
   annoForDocument,
   annoForSession,
   annoFormatMarkdown,
   annoGroupDocuments,
+  annoMergeDraft,
   annoNormalizeAnnotation,
   annoNormalizeList,
   annoPatch,
+  annoPickSendButton,
   annoMarkSent,
   annoPendingAnnotations,
-  annoBuildAgentPrompt,
   annoQuotePreview,
   annoReadStore,
   annoRemove,
   annoResolveSegment,
+  annoSendAllKeyAction,
   annoUpsert,
   annoVisibleAnnotations,
   annoWriteStore,
@@ -426,4 +433,97 @@ test('scopes visible annotations and numbers them consistently', () => {
   assert.equal(visible.numbers.get('c-old'), 2);
   assert.equal(visible.numbers.get('c-new'), 3);
   assert.equal(visible.numbers.has('old'), false);
+});
+
+test('the editor exposes exactly the two footer actions', () => {
+  assert.deepEqual([...ANNO_EDITOR_ACTIONS], ['close', 'delete']);
+});
+
+test('routes editor footer clicks to close or delete', () => {
+  const targetWith = (action) => ({
+    closest: () => ({ getAttribute: () => action }),
+  });
+  assert.equal(annoEditorActionOf(targetWith('close')), 'close');
+  assert.equal(annoEditorActionOf(targetWith('delete')), 'delete');
+  assert.equal(annoEditorActionOf(targetWith('archive')), null);
+  assert.equal(annoEditorActionOf(targetWith(null)), null);
+  assert.equal(annoEditorActionOf(null), null);
+  assert.equal(annoEditorActionOf('text'), null);
+  assert.equal(annoEditorActionOf({}), null);
+});
+
+test('merges the annotation prompt into the draft exactly once', () => {
+  assert.equal(annoMergeDraft('hello', 'PROMPT'), 'hello\n\nPROMPT');
+  assert.equal(annoMergeDraft('', 'PROMPT'), 'PROMPT');
+  assert.equal(annoMergeDraft('   ', 'PROMPT'), 'PROMPT');
+  // A retry over a draft that already carries the prompt must not stack it.
+  assert.equal(annoMergeDraft('hello\n\nPROMPT', 'PROMPT'), 'hello\n\nPROMPT');
+  assert.equal(annoMergeDraft('hello\n\nPROMPT\n', 'PROMPT'), 'hello\n\nPROMPT');
+  assert.equal(annoMergeDraft('hello', ''), 'hello');
+});
+
+test('detects a host transition that took the merged submission', () => {
+  const plain = { draft: 'hello\n\nPROMPT', phase: 'plain' };
+  assert.equal(annoComposerTookSubmission(plain, { draft: '', phase: 'plain' }), true);
+  assert.equal(annoComposerTookSubmission(plain, { draft: 'hello\n\nPROMPT', phase: 'sending' }), true);
+  assert.equal(annoComposerTookSubmission(plain, { draft: 'hello\n\nPROMPT', phase: 'plain' }), false);
+  assert.equal(
+    annoComposerTookSubmission({ draft: 'hello', phase: 'sending' }, { draft: 'hello', phase: 'sending' }),
+    false,
+  );
+  assert.equal(annoComposerTookSubmission(plain, null), false);
+});
+
+test('Cmd/Ctrl+Enter sends all from any focus but never from annotation UI', () => {
+  const base = {
+    key: 'Enter',
+    metaKey: true,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    isComposing: false,
+    keyCode: 13,
+    pendingCount: 2,
+    inAnnotationUi: false,
+    editorOpen: false,
+  };
+  // Focus in the composer input (including an empty draft) is no longer a
+  // reason to skip: the key owns the pending batch.
+  assert.equal(annoSendAllKeyAction(base), 'send-all');
+  assert.equal(annoSendAllKeyAction({ ...base, metaKey: false, ctrlKey: true }), 'send-all');
+  assert.equal(annoSendAllKeyAction({ ...base, pendingCount: 0 }), 'pass');
+  assert.equal(annoSendAllKeyAction({ ...base, inAnnotationUi: true }), 'pass');
+  assert.equal(annoSendAllKeyAction({ ...base, editorOpen: true }), 'pass');
+  assert.equal(annoSendAllKeyAction({ ...base, metaKey: false, ctrlKey: false }), 'pass');
+  assert.equal(annoSendAllKeyAction({ ...base, shiftKey: true }), 'pass');
+  assert.equal(annoSendAllKeyAction({ ...base, isComposing: true }), 'pass');
+  assert.equal(annoSendAllKeyAction({ ...base, keyCode: 229 }), 'pass');
+});
+
+test('the composer rejects send-all while a command or approval is active', () => {
+  assert.equal(annoComposerAcceptsSendAll({ draft: 'hello' }), true);
+  assert.equal(annoComposerAcceptsSendAll({ draft: '' }), true);
+  assert.equal(annoComposerAcceptsSendAll({ draft: '/goal x' }), false);
+  assert.equal(annoComposerAcceptsSendAll({ draft: '  /goal x' }), false);
+  assert.equal(annoComposerAcceptsSendAll({ draft: 'hello', commandOpen: true }), false);
+  assert.equal(annoComposerAcceptsSendAll({ draft: 'hello', pendingInteraction: true }), false);
+});
+
+test('picks the send action and never the stop square', () => {
+  const button = (className, options) => {
+    const opts = options || {};
+    return {
+      className,
+      hasAttribute: (name) => opts.busy !== false && name === 'aria-busy',
+      querySelector: (selector) => (opts.stop === true && selector === 'svg rect' ? {} : null),
+    };
+  };
+  const stop = button('x_primary', { stop: true });
+  const send = button('x_primary');
+  assert.equal(annoPickSendButton([stop, send]), send);
+  assert.equal(annoPickSendButton([stop]), null);
+  assert.equal(annoPickSendButton([button('x_primary', { busy: false })]), null);
+  assert.equal(annoPickSendButton([button('x_secondary')]), null);
+  assert.equal(annoPickSendButton([]), null);
+  assert.equal(annoPickSendButton(null), null);
 });

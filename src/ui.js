@@ -234,10 +234,23 @@ function AnnoEditor(props) {
     };
     const types = ['pointerdown', 'mousedown', 'click', 'keydown', 'keypress', 'input'];
     for (const type of types) card.addEventListener(type, stop, false);
+    // The card stops click propagation before the host's React root sees it, so
+    // the buttons' own onClick never fires; handle them natively here instead.
+    const act = (event) => {
+      // `stop` above already shielded the host from this click; here we only
+      // route it to the editor action.
+      const action = annoEditorActionOf(event.target);
+      if (action === null) return;
+      event.stopPropagation();
+      if (action === 'close') runtime.setEditor(null);
+      else runtime.removeAnnotation(editor.id);
+    };
+    card.addEventListener('click', act, false);
     return () => {
+      card.removeEventListener('click', act, false);
       for (const type of types) card.removeEventListener(type, stop, false);
     };
-  }, []);
+  }, [editor.id]);
 
   React.useEffect(
     () => () => {
@@ -314,10 +327,16 @@ function AnnoEditor(props) {
         { className: 'anno-editor-footer' },
         h(
           'button',
-          { type: 'button', className: 'anno-text-btn anno-text-btn-danger', onClick: () => runtime.removeAnnotation(annotation.id) },
+          // The native `act` listener is the authoritative path (the card shields
+          // delegated React clicks); onClick stays as an idempotent fallback.
+          { type: 'button', className: 'anno-text-btn anno-text-btn-danger', 'data-anno-action': 'delete', onClick: () => runtime.removeAnnotation(annotation.id) },
           t('editor.delete'),
         ),
-        h('button', { type: 'button', className: 'anno-text-btn anno-text-btn-primary', onClick: close }, t('editor.close')),
+        h(
+          'button',
+          { type: 'button', className: 'anno-text-btn anno-text-btn-primary', 'data-anno-action': 'close', onClick: close },
+          t('editor.close'),
+        ),
       ),
     ),
   );
@@ -496,9 +515,11 @@ function AnnoPendingCard(props) {
 
 /**
  * Session-scoped send bridge. It lives in the composer dock (always mounted
- * with the composer's standard props) and intercepts exactly one gesture: a
- * click on the host's primary send button while the composer already has text
- * and annotations are pending.
+ * with the composer's standard props) and folds pending annotations into the
+ * host composer: the prompt joins the draft and the host's own send button is
+ * clicked, so attachments ride along and the host keeps its queue/steer
+ * decision. It intercepts a primary-send click and a plain Enter with text;
+ * Cmd/Ctrl+Enter is routed here by `runtime.sendPendingAnnotations`.
  */
 function AnnoSendBridge(props) {
   const runtime = props.runtime;
@@ -516,17 +537,152 @@ function AnnoSendBridge(props) {
   const inputRef = React.useRef(input);
   const statusRef = React.useRef(status);
   const sendingRef = React.useRef(false);
+  const disposedRef = React.useRef(false);
   inputRef.current = input;
   statusRef.current = status;
 
   React.useEffect(() => {
+    disposedRef.current = false;
     const note = (ok, reason) => {
       runtime.diag.composerMerge = { at: Date.now(), ok: ok === true, reason: reason };
     };
+    /**
+     * The host's primary SEND button inside the composer card, or null.
+     *
+     * While a run is interruptible the host renders an independent stop button
+     * with the same `_primary` class; the single primary button also acts as
+     * Stop while the composer is empty. The Stop action draws a square
+     * (`<rect>`), while Send, Retry and the sending spinner all draw paths — so
+     * exclude any candidate carrying a square, then require the send action's
+     * `aria-busy` marker. Never fall back to an unmarked button: clicking Stop
+     * would abort the run instead of sending.
+     */
+    const primaryButton = () => {
+      const card = document.querySelector('[data-composer-card]');
+      return card === null ? null : annoPickSendButton(card.querySelectorAll('button'));
+    };
+    /** Poll `predicate` until it returns true or `timeoutMs` elapses. */
+    const waitUntil = (predicate, timeoutMs, stepMs) => new Promise((resolve) => {
+      const startedAt = Date.now();
+      const tick = () => {
+        let ok = false;
+        try {
+          ok = predicate() === true;
+        } catch {
+          ok = false;
+        }
+        if (ok) {
+          resolve(true);
+          return;
+        }
+        if (Date.now() - startedAt >= timeoutMs) {
+          resolve(false);
+          return;
+        }
+        window.setTimeout(tick, stepMs);
+      };
+      // Wait one step before the first check: the draft write re-renders the
+      // primary action (Stop/Continue → Send), and clicking the old action
+      // would abort or retry instead of sending.
+      window.setTimeout(tick, stepMs);
+    });
+    /** Restore the draft the user had before a failed merge. */
+    const restoreDraft = (text) => {
+      try {
+        inputActions.setDraft(text);
+      } catch {
+        /* the annotations stay pending either way */
+      }
+    };
+    /** Whether the composer can take the prompt without corrupting a command. */
+    const acceptsSendAll = () => annoComposerAcceptsSendAll({
+      draft: inputRef.current && typeof inputRef.current.draft === 'string' ? inputRef.current.draft : '',
+      commandOpen: document.querySelector('[data-composer-command]') !== null,
+      pendingInteraction: Boolean(statusRef.current && statusRef.current.pendingInteraction),
+    });
+    /**
+     * Merge `prompt` into the composer and let the host send it.
+     *
+     * Waiting for the send button to appear and become usable keeps attachment
+     * uploads inside the same message (`uploadsPending` disables the button).
+     * Clicking the host's own send button, instead of calling
+     * `inputActions.submit()`, keeps the host's queue/steer decision.
+     *
+     * Every failure path restores the original draft: the annotations stay
+     * pending, and a retry must not stack the prompt twice.
+     */
+    const submitMerged = async (prompt) => {
+      if (sendingRef.current) return false;
+      if (!inputActions || typeof inputActions.setDraft !== 'function') return false;
+      if (!acceptsSendAll()) return false;
+      const state = inputRef.current;
+      const status = statusRef.current;
+      if (status && status.pendingInteraction) return false;
+      const current = state && typeof state.draft === 'string' ? state.draft : '';
+      if (current.trimStart().startsWith('/')) return false;
+      const prePhase = state && typeof state.phase === 'string' ? state.phase : 'plain';
+      sendingRef.current = true;
+      runtime.setNotice('sending');
+      try {
+        const combined = annoMergeDraft(current, prompt);
+        try {
+          inputActions.setDraft(combined);
+        } catch {
+          note(false, 'set-draft-failed');
+          return false;
+        }
+        const ready = await waitUntil(() => {
+          if (disposedRef.current) return true;
+          const button = primaryButton();
+          if (button === null || button.disabled === true) return false;
+          const next = inputRef.current;
+          return next !== null && typeof next.draft === 'string' && next.draft.trim() !== '';
+        }, 30000, 80);
+        if (disposedRef.current) return false;
+        if (!ready) {
+          note(false, 'primary-not-ready');
+          restoreDraft(current);
+          return false;
+        }
+        const button = primaryButton();
+        if (button === null || button.disabled === true) {
+          note(false, 'primary-not-ready');
+          restoreDraft(current);
+          return false;
+        }
+        try {
+          button.click();
+        } catch {
+          note(false, 'submit-failed');
+          restoreDraft(current);
+          return false;
+        }
+        // Success is a transition: the draft clears, or a plain/claimed
+        // composer enters a sending phase. An already-sending phase is not
+        // proof of ours.
+        const before = { draft: combined, phase: prePhase };
+        const taken = await waitUntil(
+          () => !disposedRef.current && annoComposerTookSubmission(before, inputRef.current),
+          5000,
+          80,
+        );
+        if (disposedRef.current) return false;
+        if (!taken) {
+          note(false, 'submit-not-taken');
+          restoreDraft(current);
+          return false;
+        }
+        note(true, 'merged');
+        return true;
+      } finally {
+        sendingRef.current = false;
+      }
+    };
     const onClick = (event) => {
       if (sendingRef.current) return;
-      if (!inputActions || typeof inputActions.setDraft !== 'function' || typeof inputActions.submit !== 'function') {
+      if (!inputActions || typeof inputActions.setDraft !== 'function') {
         note(false, 'input-actions-missing');
+        runtime.setNotice('failed');
         return;
       }
       const target = event.target;
@@ -538,13 +694,12 @@ function AnnoSendBridge(props) {
       if (button === null) return;
       const className = typeof button.className === 'string' ? button.className : '';
       if (!/(?:^|\s)\S*_primary(?:\s|$)/.test(className)) return;
-      if (button.disabled) {
-        note(false, 'primary-disabled');
-        return;
-      }
+      // The independent stop button shares the class; never merge on a stop click.
+      const sendButton = primaryButton();
+      if (sendButton === null || button !== sendButton) return;
       const sessionState = statusRef.current;
-      if (sessionState && (sessionState.running || sessionState.pendingInteraction)) {
-        note(false, 'session-busy');
+      if (sessionState && sessionState.pendingInteraction) {
+        note(false, 'approval-pending');
         return;
       }
       const state = inputRef.current;
@@ -555,36 +710,23 @@ function AnnoSendBridge(props) {
       }
       const pendingNow = runtime.pendingAnnotations();
       if (pendingNow.length === 0) return;
+      if (!acceptsSendAll()) return;
       event.preventDefault();
       event.stopPropagation();
       const prompt = annoBuildAgentPrompt(pendingNow, { zh: annoIsChineseLocale(runtime) });
-      const combined = current.replace(/\s+$/, '') + '\n\n' + prompt;
       const ids = pendingNow.map((item) => item.id);
-      sendingRef.current = true;
-      try {
-        inputActions.setDraft(combined);
-        note(true, 'merged');
-      } catch {
-        sendingRef.current = false;
-        note(false, 'set-draft-failed');
-        runtime.setNotice('failed');
-        return;
-      }
-      window.setTimeout(() => {
-        try {
-          inputActions.submit();
-          runtime.store.removeMany(ids);
-          runtime.repaint();
-          runtime.setNotice('sent');
-        } catch {
-          note(false, 'submit-failed');
+      void submitMerged(prompt).then((ok) => {
+        if (!ok) {
           runtime.setNotice('failed');
-        } finally {
-          sendingRef.current = false;
+          return;
         }
-      }, 100);
+        runtime.store.removeMany(ids);
+        runtime.repaint();
+        runtime.setNotice('sent');
+      });
     };
     const onKeyDown = (event) => {
+      if (sendingRef.current || event.repeat) return;
       if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
       if (event.isComposing || event.keyCode === 229) return;
       const target = event.target;
@@ -593,49 +735,45 @@ function AnnoSendBridge(props) {
       if (target.closest('[data-composer-card]') === null) return;
       if (target.closest('[contenteditable="true"]') === null) return;
       if (document.querySelector('[data-composer-command]') !== null) return;
-      if (!inputActions || typeof inputActions.setDraft !== 'function' || typeof inputActions.submit !== 'function') return;
+      if (!inputActions || typeof inputActions.setDraft !== 'function') return;
       const state = inputRef.current;
-      if (!state || state.phase !== 'plain') return;
+      if (!state || state.phase === 'sending') return;
       const current = typeof state.draft === 'string' ? state.draft : '';
       if (current.trim() === '' || current.trimStart().startsWith('/')) return;
       const sessionState = statusRef.current;
-      if (sessionState && (sessionState.running || sessionState.pendingInteraction)) return;
+      if (sessionState && sessionState.pendingInteraction) return;
       const pendingNow = runtime.pendingAnnotations();
       if (pendingNow.length === 0) return;
-      const primary = document.querySelector('[data-composer-card] button[class*="_primary"]');
-      if (primary && primary.disabled) return;
+      if (!acceptsSendAll()) return;
+      const primary = primaryButton();
+      if (primary !== null && primary.disabled) return;
       event.preventDefault();
       event.stopPropagation();
       const prompt = annoBuildAgentPrompt(pendingNow, { zh: annoIsChineseLocale(runtime) });
-      const combined = current.replace(/\s+$/, '') + '\n\n' + prompt;
       const ids = pendingNow.map((item) => item.id);
-      sendingRef.current = true;
-      try {
-        inputActions.setDraft(combined);
-        runtime.diag.composerMerge = { at: Date.now(), ok: true, reason: 'merged-enter' };
-      } catch {
-        sendingRef.current = false;
-        runtime.diag.composerMerge = { at: Date.now(), ok: false, reason: 'set-draft-failed' };
-        runtime.setNotice('failed');
-        return;
-      }
-      window.setTimeout(() => {
-        try {
-          inputActions.submit();
-          runtime.store.removeMany(ids);
-          runtime.repaint();
-          runtime.setNotice('sent');
-        } catch {
-          runtime.diag.composerMerge = { at: Date.now(), ok: false, reason: 'submit-failed' };
+      void submitMerged(prompt).then((ok) => {
+        if (!ok) {
           runtime.setNotice('failed');
-        } finally {
-          sendingRef.current = false;
+          return;
         }
-      }, 100);
+        runtime.store.removeMany(ids);
+        runtime.repaint();
+        runtime.setNotice('sent');
+      });
     };
+    // `sendPendingAnnotations` prefers this route, so the button keeps
+    // attachments and the host's queue/steer behaviour.
+    const busy = () => sendingRef.current;
+    runtime.composerSubmit = submitMerged;
+    runtime.composerAcceptsSendAll = acceptsSendAll;
+    runtime.composerBusy = busy;
     document.addEventListener('click', onClick, true);
     document.addEventListener('keydown', onKeyDown, true);
     return () => {
+      disposedRef.current = true;
+      if (runtime.composerSubmit === submitMerged) delete runtime.composerSubmit;
+      if (runtime.composerAcceptsSendAll === acceptsSendAll) delete runtime.composerAcceptsSendAll;
+      if (runtime.composerBusy === busy) delete runtime.composerBusy;
       document.removeEventListener('click', onClick, true);
       document.removeEventListener('keydown', onKeyDown, true);
     };

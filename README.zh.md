@@ -23,7 +23,7 @@ flowchart LR
 | --- | --- |
 | 选中文字 | 选区旁浮出评论框并自动聚焦 |
 | 输入 + `Enter` | 确认这条标注；评论收进输入框上方的「N 条注释」卡片 |
-| `Cmd/Ctrl + Enter` | 确认并立即把**全部待发送标注**发给 AI（在评论框里、或页面不在输入框时都可用） |
+| `Cmd/Ctrl + Enter` | 确认并立即把**全部待发送标注**发给 AI（焦点在正文、在输入框、输入框为空时都可用） |
 | `Shift + Enter` | 评论内换行 |
 | 评论框内没选中文字时按 `Cmd/Ctrl + C` | 复制最初选中的原文（评论框聚焦会折叠文档选区） |
 | `Esc` | 取消评论框 |
@@ -88,7 +88,7 @@ flowchart LR
   - `conversation.composer.dock`：发送桥（输入框有文字时把标注并入同一条消息）。
 - 高亮用 **CSS Custom Highlight API**（`::highlight()` + `CSS.highlights`），不修改 React 管理的 DOM，流式渲染、折叠都不会丢标注。
 - **引用锚定**：每段保存 `exact/prefix/suffix/start`，重渲染后按上下文评分重新匹配。对话按 `[data-conversation-session]` + `data-chat-anchor-key` 定位；文档按 `data-textpreview-url` / 资源地址定位。
-- **发送**走 `sessions.scope(sessionId).conversation.send(text)`，把待发送标注合成一条用户消息。
+- **发送**优先走输入框：把标注提示词写进草稿，再点宿主的发送按钮，让宿主自己决定排队还是插话，输入框里的附件也随同一条消息发出；输入框不可用时（如只有文档视图）才回退到 `sessions.scope(sessionId).conversation.send(text)`。
 - **编号**：只给当前可见的标注编号——当前会话的对话标注 + 当前打开文档里的标注，按创建时间从 01 开始连续编号；其他会话、未打开文档、已发送的标注不占号，所以每次发送后序号自然回到 01。
 - **HTML 预览**：注册 `@fanfan4589/dsh-annotation/html` 这个文档实现（`priority: 'extension'`，高于内置 HTML 渲染器），在 iframe 内注入桥接脚本：选区与引用锚定、CSS Highlight 绘制、编号圆点、命中测试、跳转都在帧内完成，通过 `postMessage` 与父页面的运行时通信。父页面只存 `exact/prefix/suffix/start`，不碰 iframe 的 DOM。相对路径的 `<script src>` / `<link rel=stylesheet>` 会在文件自身会话权限下读取并以内联 data URL 注入，保持本地报告页的样式。
 - **发送后清理**：发送成功后立即移除本轮全部标注；`cleanupSentAnnotations` 在启动时清掉遗留的已发送记录。
@@ -110,7 +110,9 @@ dsh plugin --profile <profile> add @fanfan4589/dsh-annotation
 
 ```bash
 node build.mjs                 # 生成 client.js
-node --test test/core.test.mjs # 24 个纯逻辑用例
+node --test test/core.test.mjs # 31 个纯逻辑用例
+node --test test/editor.test.mjs # 弹窗按钮分派 + 产物守卫
+node --test test/send.test.mjs # 合并发送路径 + 快捷键决策守卫
 node test/smoke.mjs            # 产物加载 + 槽位注册 + 组件渲染冒烟
 node --test test/html.test.mjs # HTML 地址、资产内联与桥接序列化
 node tools/validate.mjs        # manifest/locale/icon/产物校验
