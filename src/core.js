@@ -192,6 +192,12 @@ export function annoNormalizeAnnotation(raw, now) {
     annotation.docKey = raw.docKey;
     const path = annoClampText(raw.path, 2000);
     if (path !== '') annotation.path = path;
+    // The conversation a document annotation was made in. Records written
+    // before this field existed have no session and keep the older
+    // open-document fallback, so they still reach the right conversation.
+    if (typeof raw.sessionId === 'string' && raw.sessionId !== '') {
+      annotation.sessionId = raw.sessionId;
+    }
   }
   return annotation;
 }
@@ -206,17 +212,19 @@ function annoCreatedOrder(a, b) {
 
 /**
  * Annotations a reader can currently reach: chat rows of the active session
- * plus annotations of the documents open in it. Storage may hold unsent
- * annotations of other sessions or unopened documents; they are not numbered,
- * so the visible set starts at 1 and does not shift between sessions. Numbers
- * are assigned in creation order so pins and the composer card always agree.
+ * plus the documents annotated in it. Storage may hold unsent annotations of
+ * other sessions, or of documents this conversation never touched; they are
+ * not numbered, so the visible set starts at 1 and does not shift between
+ * sessions. Numbers are assigned in creation order so pins and the composer
+ * card always agree.
  */
 export function annoVisibleAnnotations(list, options) {
   const opts = options || {};
   const sessionId = typeof opts.sessionId === 'string' ? opts.sessionId : null;
-  // With `openDocs`, only annotations of documents open in this conversation
-  // are visible; without it every document annotation is considered, which is
-  // the offline/test default. Sent annotations never take a number.
+  // With `openDocs`, a document annotation is visible when it was made in this
+  // conversation or when its document is open here (the older records); without
+  // it every document annotation is considered, which is the offline/test
+  // default. Sent annotations never take a number.
   const scoped = Array.isArray(opts.openDocs);
   const openKeys = new Set();
   const openPaths = new Set();
@@ -236,11 +244,7 @@ export function annoVisibleAnnotations(list, options) {
       continue;
     }
     if (item.source !== 'document') continue;
-    if (scoped) {
-      const byKey = typeof item.docKey === 'string' && openKeys.has(item.docKey);
-      const byPath = annoPathIsAbsolute(item.path) && openPaths.has(item.path);
-      if (!byKey && !byPath) continue;
-    }
+    if (scoped && !annoDocumentInSession(item, sessionId, openKeys, openPaths)) continue;
     documents.push(item);
   }
   chat.sort(annoCreatedOrder);
@@ -357,11 +361,43 @@ export function annoForDocument(list, docKey, path) {
 }
 
 /**
+ * Short label for one document annotation: the file it was made in.
+ *
+ * A batch may now hold annotations from several documents, so the composer
+ * card names the file whenever the list spans more than one. Paths win over
+ * resource addresses because they read better; both are reduced to the file
+ * name.
+ *
+ * @param annotation - stored annotation of either source.
+ * @returns the last path segment, or '' when the record names no document.
+ */
+export function annoDocumentLabel(annotation) {
+  if (!annotation || typeof annotation !== 'object') return '';
+  const raw =
+    typeof annotation.path === 'string' && annotation.path !== ''
+      ? annotation.path
+      : typeof annotation.docKey === 'string'
+        ? annotation.docKey
+        : '';
+  const parts = raw.split(/[?#]/)[0].split(/[\\/]/).filter(Boolean);
+  if (parts.length === 0) return '';
+  let last = parts[parts.length - 1];
+  try {
+    last = decodeURIComponent(last);
+  } catch {
+    /* keep the literal spelling */
+  }
+  return annoClampText(last, 60);
+}
+
+/**
  * Annotations waiting to be sent to the agent.
  *
  * A record is pending when it was never sent, or changed after the last send.
- * Chat records belong to the given conversation; document records belong to
- * one of the documents currently open in that conversation.
+ * Chat records belong to the given conversation, and so do document records:
+ * switching to another document must not hide what is still waiting, because
+ * the batch is sent to the conversation, not to one preview tab. Records from
+ * before document records carried a session fall back to the open documents.
  */
 export function annoPendingAnnotations(list, options) {
   const opts = options || {};
@@ -376,13 +412,34 @@ export function annoPendingAnnotations(list, options) {
       if (sessionId !== null && item.sessionId === sessionId) out.push(item);
       continue;
     }
-    const byKey = typeof item.docKey === 'string' && docKeys.has(item.docKey);
-    const byPath = annoPathIsAbsolute(item.path) && docPaths.has(item.path);
-    if (byKey || byPath) out.push(item);
+    if (annoDocumentInSession(item, sessionId, docKeys, docPaths)) out.push(item);
   }
   // The store prepends new records, so `list` arrives newest first. Numbering,
   // the pending card and the agent message all follow selection order instead.
   return out.sort(annoCreatedOrder);
+}
+
+/**
+ * Whether one document annotation belongs to the conversation being read.
+ *
+ * A record carries the session it was made in, so it stays reachable after
+ * another document replaces the preview. Records written before that field
+ * existed only know their document, so they count when that document is one of
+ * the open ones.
+ *
+ * @param item - stored document annotation.
+ * @param sessionId - conversation being read, or null for any conversation.
+ * @param openKeys - resource addresses open in the sidebar.
+ * @param openPaths - absolute paths open in the sidebar.
+ * @returns whether the annotation belongs to this conversation's batch.
+ */
+function annoDocumentInSession(item, sessionId, openKeys, openPaths) {
+  if (!item) return false;
+  const owner = typeof item.sessionId === 'string' ? item.sessionId : '';
+  if (owner !== '') return sessionId === null || owner === sessionId;
+  const byKey = typeof item.docKey === 'string' && openKeys.has(item.docKey);
+  const byPath = annoPathIsAbsolute(item.path) && openPaths.has(item.path);
+  return byKey || byPath;
 }
 
 /** Stamp annotations as sent at the given time. Returns a new list. */

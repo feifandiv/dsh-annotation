@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims
 to follow [Semantic Versioning](https://semver.org/).
 
+## [2.7.0] - 2026-12-14
+
+### Changed
+- **Annotating no longer costs the page its interactions.** A document now
+  loads as a blob document in the same opaque `sandbox="allow-scripts"` frame
+  the builtin interactive preview uses, instead of `srcDoc`: the frame gets a
+  real URL, so a page with a table of contents navigates its `#anchors` again.
+  The bridge inside the frame adds a fallback — when a same-document jump did
+  not happen (or the document fell back to `about:srcdoc`, where a click would
+  reload it), it scrolls to the target itself and syncs `location.hash`. Only
+  `<a href="#…">` clicks are considered; page clicks, buttons and the page's own
+  scripts are untouched, and the opaque origin and script-only permission are
+  unchanged.
+- The prepared document is cached per source, so an unrelated re-render no
+  longer replaces the object URL and drops the reader back to the top of a page
+  they had just navigated. The URL is released when the document changes or the
+  preview unmounts.
+- **Pending annotations accumulate across documents.** A document annotation now
+  records the conversation it was made in, so switching the sidebar to another
+  file keeps the previous file's unsent annotations in the card: one "Send all"
+  sends the whole batch, and its numbering covers every document of the
+  conversation. Records written before this field existed still belong to the
+  documents open at the time, so nothing old disappears. When a batch spans
+  several files, the card names the file of each row.
+
 ## [2.6.4] - 2026-12-03
 
 ### Fixed

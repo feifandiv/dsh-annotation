@@ -7,7 +7,10 @@
  * message contract the parent listens for.
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   annoHtmlAppendBridge,
   annoHtmlBase64,
@@ -18,6 +21,8 @@ import {
   annoHtmlRelativeReference,
 } from '../src/html.js';
 import { ANNO_COLORS } from '../src/core.js';
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 test('decodes session and absolute file addresses', () => {
   assert.deepEqual(
@@ -85,4 +90,30 @@ test('the serialized bridge compiles as classic script', () => {
   assert.ok(start > 0 && end > start);
   const code = script.slice(start, end);
   assert.doesNotThrow(() => new Function(code));
+});
+
+test('the bridge keeps in-page anchors working without weakening isolation', () => {
+  const source = annoHtmlBridgeMain.toString();
+  // A sandboxed, opaque-origin frame may refuse `#anchor` navigation; the
+  // bridge therefore follows the fragment itself, after the page's handlers.
+  assert.ok(source.includes("addEventListener('click', onClick"), 'the bridge must listen for clicks');
+  assert.ok(source.includes("closest('a[href]')"), 'only link clicks are considered');
+  assert.ok(source.includes('scrollIntoView'), 'the jump is performed directly');
+  assert.ok(source.includes('event.defaultPrevented'), 'a page that handles its own click wins');
+  assert.equal(/removeAttribute\(['"]sandbox/.test(source), false);
+});
+
+test('the built bundle serves the page through an object URL, not srcDoc', () => {
+  // `about:srcdoc` gives the frame no URL a fragment can navigate to, which is
+  // why a table of contents did nothing in annotatable mode. The shipped
+  // interactive preview uses a blob document for the same reason.
+  const bundle = fs.readFileSync(path.join(root, 'client.js'), 'utf8');
+  assert.ok(bundle.includes("URL.createObjectURL(new Blob([html]"), 'the document must be a blob document');
+  assert.ok(bundle.includes('URL.revokeObjectURL'), 'the object URL must be released');
+  assert.ok(bundle.includes('{ src: view.url }'), 'the frame must load the blob document');
+  assert.ok(bundle.includes("view.url === '' ?"), 'srcDoc only survives as the no-Blob fallback');
+  assert.ok(bundle.includes('preparedRef'), 'an equal document must reuse its object URL');
+  assert.ok(bundle.includes('releasePrepared'), 'the cached document must be released on unmount');
+  assert.ok(bundle.includes('sandbox: \'allow-scripts\'') || bundle.includes("sandbox: 'allow-scripts'"),
+    'the opaque sandbox stays');
 });

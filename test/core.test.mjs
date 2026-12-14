@@ -15,6 +15,7 @@ import {
   annoBuildAgentPrompt,
   annoComposerAcceptsSendAll,
   annoComposerTookSubmission,
+  annoDocumentLabel,
   annoEditorActionOf,
   annoExportPayload,
   annoForDocument,
@@ -433,6 +434,87 @@ test('scopes visible annotations and numbers them consistently', () => {
   assert.equal(visible.numbers.get('c-old'), 2);
   assert.equal(visible.numbers.get('c-new'), 3);
   assert.equal(visible.numbers.has('old'), false);
+});
+
+test('the batch keeps annotations of documents another preview replaced', () => {
+  // Two documents annotated in the same conversation, then the sidebar moves to
+  // a third one. The first two still have to travel with the next send.
+  const annotated = (id, sessionId, docKey, at) => ({
+    id,
+    source: 'document',
+    sessionId,
+    docKey,
+    path: '/w/' + id + '.md',
+    color: 'yellow',
+    note: '',
+    createdAt: at,
+    updatedAt: at,
+    segments: [annoBuildSegment(TEXT, 0, 4)],
+  });
+  const list = [
+    annotated('first', 's-1', 'doc-first', 1),
+    annotated('second', 's-1', 'doc-second', 2),
+    annotated('elsewhere', 's-2', 'doc-elsewhere', 3),
+    { id: 'legacy', source: 'document', docKey: 'doc-legacy', createdAt: 4, segments: [annoBuildSegment(TEXT, 0, 4)] },
+  ];
+  const pending = annoPendingAnnotations(list, {
+    sessionId: 's-1',
+    docKeys: ['doc-second'],
+    docPaths: ['/w/second.md'],
+  });
+  assert.deepEqual(pending.map((item) => item.id), ['first', 'second'],
+    'both documents of this conversation stay pending, and another session does not leak in');
+  const withLegacy = annoPendingAnnotations(list, {
+    sessionId: 's-1',
+    docKeys: ['doc-legacy'],
+    docPaths: [],
+  });
+  assert.deepEqual(withLegacy.map((item) => item.id), ['first', 'second', 'legacy'],
+    'a record without a session still follows its open document');
+});
+
+test('numbers cover every document of the conversation, not just the open one', () => {
+  const list = [
+    { id: 'doc-a', source: 'document', sessionId: 's-1', docKey: 'doc-a', createdAt: 1 },
+    { id: 'doc-b', source: 'document', sessionId: 's-1', docKey: 'doc-b', createdAt: 2 },
+    { id: 'chat', source: 'chat', sessionId: 's-1', createdAt: 3 },
+  ];
+  const visible = annoVisibleAnnotations(list, { sessionId: 's-1', openDocs: [{ docKey: 'doc-b' }] });
+  assert.equal(visible.count, 3);
+  assert.deepEqual(visible.documents.map((item) => item.id), ['doc-a', 'doc-b']);
+  assert.equal(visible.numbers.get('doc-a'), 1);
+  assert.equal(visible.numbers.get('doc-b'), 2);
+  assert.equal(visible.numbers.get('chat'), 3);
+});
+
+test('a session-scoped document annotation keeps its owner through normalization', () => {
+  const normalized = annoNormalizeAnnotation({
+    id: 'scoped',
+    source: 'document',
+    sessionId: 's-9',
+    docKey: 'dsh-resource://file/session/s-9/notes/a.md',
+    path: '/w/notes/a.md',
+    color: 'yellow',
+    segments: [annoBuildSegment(TEXT, 0, 4)],
+  });
+  assert.equal(normalized.sessionId, 's-9');
+  const legacy = annoNormalizeAnnotation({
+    id: 'legacy-doc',
+    source: 'document',
+    docKey: 'dsh-resource://file/session/s-9/notes/b.md',
+    color: 'yellow',
+    segments: [annoBuildSegment(TEXT, 0, 4)],
+  });
+  assert.equal('sessionId' in legacy, false, 'older records keep no session field');
+});
+
+test('names the document of a row by its file name', () => {
+  assert.equal(annoDocumentLabel({ path: '/w/notes/a.md' }), 'a.md');
+  assert.equal(annoDocumentLabel({ docKey: 'dsh-resource://file/session/s-1/notes/b.md?a=1' }), 'b.md');
+  assert.equal(annoDocumentLabel({ path: 'C:\\work\\c.md' }), 'c.md');
+  assert.equal(annoDocumentLabel({ path: '/w/%E4%B8%AD%E6%96%87.md' }), '中文.md');
+  assert.equal(annoDocumentLabel({}), '');
+  assert.equal(annoDocumentLabel(null), '');
 });
 
 test('the editor exposes exactly the two footer actions', () => {

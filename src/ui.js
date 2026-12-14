@@ -429,6 +429,15 @@ function AnnoPendingCard(props) {
     runtime.reveal(annotation);
   };
 
+  // The batch now spans every document annotated in this conversation, so name
+  // the file when a row belongs to a different one than the preview on screen.
+  const documentLabels = new Set(
+    pending
+      .filter((annotation) => annotation.source === 'document')
+      .map((annotation) => annoDocumentLabel(annotation)),
+  );
+  const showLabels = documentLabels.size > 1;
+
   return h(
     'div',
     {
@@ -488,6 +497,9 @@ function AnnoPendingCard(props) {
                 h(
                   'span',
                   { className: 'anno-pending-text' },
+                  showLabels && annotation.source === 'document'
+                    ? h('span', { className: 'anno-pending-doc' }, annoDocumentLabel(annotation))
+                    : null,
                   h('span', { className: 'anno-pending-quote' }, annoQuotePreview(annotation, 92)),
                   typeof annotation.note === 'string' && annotation.note.trim() !== ''
                     ? h('span', { className: 'anno-pending-note' }, annotation.note.trim())
@@ -882,6 +894,7 @@ function annoPluginCss() {
     '.anno-pending-num{flex:none;min-width:16px;height:16px;border-radius:999px;background:color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent);color:var(--dsw-alias-brand-primary);font-size:10px;line-height:16px;text-align:center;}',
     '.anno-pending-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}',
     '.anno-pending-quote{overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.4;}',
+    '.anno-pending-doc{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;opacity:.62;font-variant-numeric:tabular-nums;}',
     '.anno-pending-note{color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.4;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;}',
     '.anno-pending-hint{padding:4px 6px 2px;color:var(--dsw-alias-label-secondary);font-size:10.5px;}',
     '.anno-notice{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:1220;padding:6px 12px;border-radius:999px;background:var(--dsw-alias-bg-overlay);border:0.5px solid var(--dsw-alias-border-l2);box-shadow:0 8px 22px rgba(0,0,0,0.18);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;pointer-events:none;}',

@@ -199,6 +199,12 @@ function annoNormalizeAnnotation(raw, now) {
     annotation.docKey = raw.docKey;
     const path = annoClampText(raw.path, 2000);
     if (path !== '') annotation.path = path;
+    // The conversation a document annotation was made in. Records written
+    // before this field existed have no session and keep the older
+    // open-document fallback, so they still reach the right conversation.
+    if (typeof raw.sessionId === 'string' && raw.sessionId !== '') {
+      annotation.sessionId = raw.sessionId;
+    }
   }
   return annotation;
 }
@@ -213,17 +219,19 @@ function annoCreatedOrder(a, b) {
 
 /**
  * Annotations a reader can currently reach: chat rows of the active session
- * plus annotations of the documents open in it. Storage may hold unsent
- * annotations of other sessions or unopened documents; they are not numbered,
- * so the visible set starts at 1 and does not shift between sessions. Numbers
- * are assigned in creation order so pins and the composer card always agree.
+ * plus the documents annotated in it. Storage may hold unsent annotations of
+ * other sessions, or of documents this conversation never touched; they are
+ * not numbered, so the visible set starts at 1 and does not shift between
+ * sessions. Numbers are assigned in creation order so pins and the composer
+ * card always agree.
  */
 function annoVisibleAnnotations(list, options) {
   const opts = options || {};
   const sessionId = typeof opts.sessionId === 'string' ? opts.sessionId : null;
-  // With `openDocs`, only annotations of documents open in this conversation
-  // are visible; without it every document annotation is considered, which is
-  // the offline/test default. Sent annotations never take a number.
+  // With `openDocs`, a document annotation is visible when it was made in this
+  // conversation or when its document is open here (the older records); without
+  // it every document annotation is considered, which is the offline/test
+  // default. Sent annotations never take a number.
   const scoped = Array.isArray(opts.openDocs);
   const openKeys = new Set();
   const openPaths = new Set();
@@ -243,11 +251,7 @@ function annoVisibleAnnotations(list, options) {
       continue;
     }
     if (item.source !== 'document') continue;
-    if (scoped) {
-      const byKey = typeof item.docKey === 'string' && openKeys.has(item.docKey);
-      const byPath = annoPathIsAbsolute(item.path) && openPaths.has(item.path);
-      if (!byKey && !byPath) continue;
-    }
+    if (scoped && !annoDocumentInSession(item, sessionId, openKeys, openPaths)) continue;
     documents.push(item);
   }
   chat.sort(annoCreatedOrder);
@@ -364,11 +368,43 @@ function annoForDocument(list, docKey, path) {
 }
 
 /**
+ * Short label for one document annotation: the file it was made in.
+ *
+ * A batch may now hold annotations from several documents, so the composer
+ * card names the file whenever the list spans more than one. Paths win over
+ * resource addresses because they read better; both are reduced to the file
+ * name.
+ *
+ * @param annotation - stored annotation of either source.
+ * @returns the last path segment, or '' when the record names no document.
+ */
+function annoDocumentLabel(annotation) {
+  if (!annotation || typeof annotation !== 'object') return '';
+  const raw =
+    typeof annotation.path === 'string' && annotation.path !== ''
+      ? annotation.path
+      : typeof annotation.docKey === 'string'
+        ? annotation.docKey
+        : '';
+  const parts = raw.split(/[?#]/)[0].split(/[\\/]/).filter(Boolean);
+  if (parts.length === 0) return '';
+  let last = parts[parts.length - 1];
+  try {
+    last = decodeURIComponent(last);
+  } catch {
+    /* keep the literal spelling */
+  }
+  return annoClampText(last, 60);
+}
+
+/**
  * Annotations waiting to be sent to the agent.
  *
  * A record is pending when it was never sent, or changed after the last send.
- * Chat records belong to the given conversation; document records belong to
- * one of the documents currently open in that conversation.
+ * Chat records belong to the given conversation, and so do document records:
+ * switching to another document must not hide what is still waiting, because
+ * the batch is sent to the conversation, not to one preview tab. Records from
+ * before document records carried a session fall back to the open documents.
  */
 function annoPendingAnnotations(list, options) {
   const opts = options || {};
@@ -383,13 +419,34 @@ function annoPendingAnnotations(list, options) {
       if (sessionId !== null && item.sessionId === sessionId) out.push(item);
       continue;
     }
-    const byKey = typeof item.docKey === 'string' && docKeys.has(item.docKey);
-    const byPath = annoPathIsAbsolute(item.path) && docPaths.has(item.path);
-    if (byKey || byPath) out.push(item);
+    if (annoDocumentInSession(item, sessionId, docKeys, docPaths)) out.push(item);
   }
   // The store prepends new records, so `list` arrives newest first. Numbering,
   // the pending card and the agent message all follow selection order instead.
   return out.sort(annoCreatedOrder);
+}
+
+/**
+ * Whether one document annotation belongs to the conversation being read.
+ *
+ * A record carries the session it was made in, so it stays reachable after
+ * another document replaces the preview. Records written before that field
+ * existed only know their document, so they count when that document is one of
+ * the open ones.
+ *
+ * @param item - stored document annotation.
+ * @param sessionId - conversation being read, or null for any conversation.
+ * @param openKeys - resource addresses open in the sidebar.
+ * @param openPaths - absolute paths open in the sidebar.
+ * @returns whether the annotation belongs to this conversation's batch.
+ */
+function annoDocumentInSession(item, sessionId, openKeys, openPaths) {
+  if (!item) return false;
+  const owner = typeof item.sessionId === 'string' ? item.sessionId : '';
+  if (owner !== '') return sessionId === null || owner === sessionId;
+  const byKey = typeof item.docKey === 'string' && openKeys.has(item.docKey);
+  const byPath = annoPathIsAbsolute(item.path) && openPaths.has(item.path);
+  return byKey || byPath;
 }
 
 /** Stamp annotations as sent at the given time. Returns a new list. */
@@ -1390,6 +1447,85 @@ function annoHtmlBridgeMain(config) {
     scheduleReposition();
   }
 
+  /**
+   * Resolve a same-document fragment to its target element.
+   * @param {string} hash fragment without the leading '#'
+   * @returns {Element | null}
+   */
+  function fragmentTarget(hash) {
+    var id = hash;
+    try {
+      id = decodeURIComponent(hash);
+    } catch (error) {
+      /* keep the literal spelling */
+    }
+    var element = document.getElementById(id);
+    if (element) return element;
+    var named = document.getElementsByName(id);
+    return named && named.length > 0 ? named[0] : null;
+  }
+
+  /**
+   * Keep an in-page table of contents working.
+   *
+   * The frame runs under an opaque origin. A blob document gets a real URL, so
+   * following `#anchor` navigates and the browser scrolls on its own; the
+   * fallback below only runs when nothing moved, so a page that scrolls itself
+   * is never touched twice. The `about:srcdoc` document (the no-Blob fallback)
+   * has no address a fragment can navigate to: there a click would reload the
+   * whole document and lose the position, so the click is taken over and the
+   * jump is performed here.
+   * @param {MouseEvent} event
+   */
+  function onClick(event) {
+    if (event.defaultPrevented || event.button !== 0) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    var node = event.target;
+    var anchor = node && typeof node.closest === 'function' ? node.closest('a[href]') : null;
+    if (!anchor) return;
+    var href = anchor.getAttribute('href') || '';
+    if (href.charAt(0) !== '#') return;
+    var hash = href.slice(1);
+    var top = hash === '' || hash === 'top';
+    var element = top ? null : fragmentTarget(hash);
+    if (!top && !element) return;
+    if (window.location.protocol === 'about:') event.preventDefault();
+    window.setTimeout(function () {
+      if (top) {
+        try {
+          window.scrollTo(0, 0);
+        } catch (error) {
+          /* nothing to scroll */
+        }
+        return;
+      }
+      var rect = null;
+      try {
+        rect = element.getBoundingClientRect();
+      } catch (error) {
+        return;
+      }
+      var view = window.innerHeight || 0;
+      var visible = rect.top >= 0 && rect.top < view - 1;
+      if (visible) return;
+      try {
+        if (window.location.hash !== '#' + hash) window.location.hash = '#' + hash;
+      } catch (error) {
+        /* an opaque origin may refuse the URL update */
+      }
+      try {
+        rect = element.getBoundingClientRect();
+        if (rect.top < 0 || rect.top >= (window.innerHeight || 0) - 1) element.scrollIntoView({ block: 'start' });
+      } catch (error) {
+        try {
+          element.scrollIntoView(true);
+        } catch (ignored) {
+          /* nothing left to try */
+        }
+      }
+    }, 0);
+  }
+
   function onMessage(event) {
     if (event.source !== window.parent) return;
     var data = event.data;
@@ -1427,6 +1563,8 @@ function annoHtmlBridgeMain(config) {
   document.addEventListener('mouseup', onMouseUp, true);
   document.addEventListener('keydown', onKeyDown, true);
   document.addEventListener('keyup', onKeyUp, true);
+  // Bubble phase, so the page's own click handlers always run first.
+  document.addEventListener('click', onClick, false);
   document.addEventListener('selectionchange', onSelectionChange, false);
   window.addEventListener('message', onMessage, false);
   window.addEventListener('scroll', onScroll, true);
@@ -1486,11 +1624,19 @@ function AnnoHtmlBody(props) {
   const content = props.content || null;
   const address = typeof props.resourceAddress === 'string' ? props.resourceAddress : '';
   const t = typeof props.t === 'function' ? props.t : (key) => String(key);
-  const state = React.useState({ html: '', status: 'loading' });
+  const state = React.useState({ html: '', url: '', status: 'loading' });
   const view = state[0];
   const setView = state[1];
   const frameRef = React.useRef(null);
   const entryRef = React.useRef(null);
+  /**
+   * The prepared document of the last successful run, keyed by its source and
+   * address. A parent re-render often hands over an equal `content` object, and
+   * an object URL cannot be re-used through a new allocation: without this
+   * cache such a re-render would replace the frame and lose the reader's
+   * scroll position on a page they had just navigated.
+   */
+  const preparedRef = React.useRef({ key: '', html: '', url: '' });
 
   const unregister = () => {
     if (entryRef.current && typeof entryRef.current === 'function') {
@@ -1520,25 +1666,46 @@ function AnnoHtmlBody(props) {
     let active = true;
     const controller = new AbortController();
     if (!content || content.kind !== 'bytes' || !content.data) {
-      setView({ html: '', status: 'unsupported' });
+      releasePrepared();
+      setView({ html: '', url: '', status: 'unsupported' });
       return () => controller.abort();
     }
     let source = '';
     try {
       source = annoHtmlDecode(content.data);
     } catch {
-      setView({ html: '', status: 'failed' });
+      releasePrepared();
+      setView({ html: '', url: '', status: 'failed' });
       return () => controller.abort();
     }
-    setView({ html: '', status: 'loading' });
+    const cacheKey = address + '\u0000' + source;
+    const prepared = preparedRef.current;
+    if (prepared.key === cacheKey && prepared.url !== '') {
+      setView({ html: '', url: prepared.url, status: 'ready' });
+      return () => controller.abort();
+    }
+    setView({ html: '', url: '', status: 'loading' });
     const scope = annoHtmlFileScope(address);
     Promise.resolve()
       .then(() => annoHtmlPrepare(source, scope, runtime, controller.signal))
       .then((html) => {
-        if (active && !controller.signal.aborted) setView({ html, status: 'ready' });
+        if (!active || controller.signal.aborted) return;
+        // A blob document is what the shipped interactive preview uses, and it
+        // is the reason a table of contents works there: the frame gets a real
+        // URL, so `#anchor` navigates instead of hitting `about:srcdoc`. The
+        // sandbox still gives it an opaque origin, so nothing new is exposed.
+        let url = '';
+        try {
+          url = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+        } catch {
+          url = '';
+        }
+        releasePrepared();
+        preparedRef.current = { key: cacheKey, html, url };
+        setView(url === '' ? { html, url: '', status: 'ready' } : { html: '', url, status: 'ready' });
       })
       .catch(() => {
-        if (active && !controller.signal.aborted) setView({ html: '', status: 'failed' });
+        if (active && !controller.signal.aborted) setView({ html: '', url: '', status: 'failed' });
       });
     return () => {
       active = false;
@@ -1546,6 +1713,22 @@ function AnnoHtmlBody(props) {
     };
   }, [content, address, runtime]);
 
+  /**
+   * Drop the cached document and release its object URL.
+   */
+  function releasePrepared() {
+    const prepared = preparedRef.current;
+    preparedRef.current = { key: '', html: '', url: '' };
+    if (prepared.url === '') return;
+    try {
+      URL.revokeObjectURL(prepared.url);
+    } catch {
+      /* already released */
+    }
+  }
+
+  // The cache outlives the per-content effect, so unmounting releases it.
+  React.useEffect(() => () => releasePrepared(), []);
   React.useEffect(() => () => unregister(), []);
 
   if (view.status === 'unsupported') return null;
@@ -1563,10 +1746,13 @@ function AnnoHtmlBody(props) {
     }, t('html.loading'));
   }
   return h('iframe', {
+    // A new document means a new browsing context: remount so the bridge binds
+    // to the frame that actually carries this file.
+    key: view.url === '' ? 'srcdoc' : view.url,
     ref: bindFrame,
     className: 'anno-html-frame',
     sandbox: 'allow-scripts',
-    srcDoc: view.html,
+    ...(view.url === '' ? { srcDoc: view.html } : { src: view.url }),
     title: t('html.frame'),
     onLoad: () => {
       if (runtime && typeof runtime.repaint === 'function') runtime.repaint();
@@ -3133,6 +3319,12 @@ function annoCreateRuntime(ctx) {
       else {
         annotation.docKey = payload.docKey;
         if (payload.path) annotation.path = payload.path;
+        // Stamp the conversation, so the batch keeps this annotation after the
+        // sidebar moves to another document. Without it a document record only
+        // exists while its own preview is the open one.
+        if (typeof runtime.state.currentSessionId === 'string' && runtime.state.currentSessionId !== '') {
+          annotation.sessionId = runtime.state.currentSessionId;
+        }
       }
       const normalized = annoNormalizeAnnotation(annotation);
       if (normalized === null) return null;
@@ -4217,6 +4409,15 @@ function AnnoPendingCard(props) {
     runtime.reveal(annotation);
   };
 
+  // The batch now spans every document annotated in this conversation, so name
+  // the file when a row belongs to a different one than the preview on screen.
+  const documentLabels = new Set(
+    pending
+      .filter((annotation) => annotation.source === 'document')
+      .map((annotation) => annoDocumentLabel(annotation)),
+  );
+  const showLabels = documentLabels.size > 1;
+
   return h(
     'div',
     {
@@ -4276,6 +4477,9 @@ function AnnoPendingCard(props) {
                 h(
                   'span',
                   { className: 'anno-pending-text' },
+                  showLabels && annotation.source === 'document'
+                    ? h('span', { className: 'anno-pending-doc' }, annoDocumentLabel(annotation))
+                    : null,
                   h('span', { className: 'anno-pending-quote' }, annoQuotePreview(annotation, 92)),
                   typeof annotation.note === 'string' && annotation.note.trim() !== ''
                     ? h('span', { className: 'anno-pending-note' }, annotation.note.trim())
@@ -4670,6 +4874,7 @@ function annoPluginCss() {
     '.anno-pending-num{flex:none;min-width:16px;height:16px;border-radius:999px;background:color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent);color:var(--dsw-alias-brand-primary);font-size:10px;line-height:16px;text-align:center;}',
     '.anno-pending-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}',
     '.anno-pending-quote{overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.4;}',
+    '.anno-pending-doc{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;opacity:.62;font-variant-numeric:tabular-nums;}',
     '.anno-pending-note{color:var(--dsw-alias-label-secondary);font-size:11px;line-height:1.4;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;}',
     '.anno-pending-hint{padding:4px 6px 2px;color:var(--dsw-alias-label-secondary);font-size:10.5px;}',
     '.anno-notice{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:1220;padding:6px 12px;border-radius:999px;background:var(--dsw-alias-bg-overlay);border:0.5px solid var(--dsw-alias-border-l2);box-shadow:0 8px 22px rgba(0,0,0,0.18);color:var(--dsw-alias-label-primary);font-family:inherit;font-size:12px;pointer-events:none;}',
@@ -5032,7 +5237,7 @@ function annoApply(ctx) {
   // state from DevTools without hunting through internal objects.
   ctx.effect(() => {
     const handle = {
-      version: '2.6.4',
+      version: '2.7.0',
       runtime,
       state: () => runtime.state,
       annotations: () => runtime.store.list(),

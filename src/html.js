@@ -766,6 +766,85 @@ export function annoHtmlBridgeMain(config) {
     scheduleReposition();
   }
 
+  /**
+   * Resolve a same-document fragment to its target element.
+   * @param {string} hash fragment without the leading '#'
+   * @returns {Element | null}
+   */
+  function fragmentTarget(hash) {
+    var id = hash;
+    try {
+      id = decodeURIComponent(hash);
+    } catch (error) {
+      /* keep the literal spelling */
+    }
+    var element = document.getElementById(id);
+    if (element) return element;
+    var named = document.getElementsByName(id);
+    return named && named.length > 0 ? named[0] : null;
+  }
+
+  /**
+   * Keep an in-page table of contents working.
+   *
+   * The frame runs under an opaque origin. A blob document gets a real URL, so
+   * following `#anchor` navigates and the browser scrolls on its own; the
+   * fallback below only runs when nothing moved, so a page that scrolls itself
+   * is never touched twice. The `about:srcdoc` document (the no-Blob fallback)
+   * has no address a fragment can navigate to: there a click would reload the
+   * whole document and lose the position, so the click is taken over and the
+   * jump is performed here.
+   * @param {MouseEvent} event
+   */
+  function onClick(event) {
+    if (event.defaultPrevented || event.button !== 0) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    var node = event.target;
+    var anchor = node && typeof node.closest === 'function' ? node.closest('a[href]') : null;
+    if (!anchor) return;
+    var href = anchor.getAttribute('href') || '';
+    if (href.charAt(0) !== '#') return;
+    var hash = href.slice(1);
+    var top = hash === '' || hash === 'top';
+    var element = top ? null : fragmentTarget(hash);
+    if (!top && !element) return;
+    if (window.location.protocol === 'about:') event.preventDefault();
+    window.setTimeout(function () {
+      if (top) {
+        try {
+          window.scrollTo(0, 0);
+        } catch (error) {
+          /* nothing to scroll */
+        }
+        return;
+      }
+      var rect = null;
+      try {
+        rect = element.getBoundingClientRect();
+      } catch (error) {
+        return;
+      }
+      var view = window.innerHeight || 0;
+      var visible = rect.top >= 0 && rect.top < view - 1;
+      if (visible) return;
+      try {
+        if (window.location.hash !== '#' + hash) window.location.hash = '#' + hash;
+      } catch (error) {
+        /* an opaque origin may refuse the URL update */
+      }
+      try {
+        rect = element.getBoundingClientRect();
+        if (rect.top < 0 || rect.top >= (window.innerHeight || 0) - 1) element.scrollIntoView({ block: 'start' });
+      } catch (error) {
+        try {
+          element.scrollIntoView(true);
+        } catch (ignored) {
+          /* nothing left to try */
+        }
+      }
+    }, 0);
+  }
+
   function onMessage(event) {
     if (event.source !== window.parent) return;
     var data = event.data;
@@ -803,6 +882,8 @@ export function annoHtmlBridgeMain(config) {
   document.addEventListener('mouseup', onMouseUp, true);
   document.addEventListener('keydown', onKeyDown, true);
   document.addEventListener('keyup', onKeyUp, true);
+  // Bubble phase, so the page's own click handlers always run first.
+  document.addEventListener('click', onClick, false);
   document.addEventListener('selectionchange', onSelectionChange, false);
   window.addEventListener('message', onMessage, false);
   window.addEventListener('scroll', onScroll, true);
@@ -862,11 +943,19 @@ export function AnnoHtmlBody(props) {
   const content = props.content || null;
   const address = typeof props.resourceAddress === 'string' ? props.resourceAddress : '';
   const t = typeof props.t === 'function' ? props.t : (key) => String(key);
-  const state = React.useState({ html: '', status: 'loading' });
+  const state = React.useState({ html: '', url: '', status: 'loading' });
   const view = state[0];
   const setView = state[1];
   const frameRef = React.useRef(null);
   const entryRef = React.useRef(null);
+  /**
+   * The prepared document of the last successful run, keyed by its source and
+   * address. A parent re-render often hands over an equal `content` object, and
+   * an object URL cannot be re-used through a new allocation: without this
+   * cache such a re-render would replace the frame and lose the reader's
+   * scroll position on a page they had just navigated.
+   */
+  const preparedRef = React.useRef({ key: '', html: '', url: '' });
 
   const unregister = () => {
     if (entryRef.current && typeof entryRef.current === 'function') {
@@ -896,25 +985,46 @@ export function AnnoHtmlBody(props) {
     let active = true;
     const controller = new AbortController();
     if (!content || content.kind !== 'bytes' || !content.data) {
-      setView({ html: '', status: 'unsupported' });
+      releasePrepared();
+      setView({ html: '', url: '', status: 'unsupported' });
       return () => controller.abort();
     }
     let source = '';
     try {
       source = annoHtmlDecode(content.data);
     } catch {
-      setView({ html: '', status: 'failed' });
+      releasePrepared();
+      setView({ html: '', url: '', status: 'failed' });
       return () => controller.abort();
     }
-    setView({ html: '', status: 'loading' });
+    const cacheKey = address + '\u0000' + source;
+    const prepared = preparedRef.current;
+    if (prepared.key === cacheKey && prepared.url !== '') {
+      setView({ html: '', url: prepared.url, status: 'ready' });
+      return () => controller.abort();
+    }
+    setView({ html: '', url: '', status: 'loading' });
     const scope = annoHtmlFileScope(address);
     Promise.resolve()
       .then(() => annoHtmlPrepare(source, scope, runtime, controller.signal))
       .then((html) => {
-        if (active && !controller.signal.aborted) setView({ html, status: 'ready' });
+        if (!active || controller.signal.aborted) return;
+        // A blob document is what the shipped interactive preview uses, and it
+        // is the reason a table of contents works there: the frame gets a real
+        // URL, so `#anchor` navigates instead of hitting `about:srcdoc`. The
+        // sandbox still gives it an opaque origin, so nothing new is exposed.
+        let url = '';
+        try {
+          url = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+        } catch {
+          url = '';
+        }
+        releasePrepared();
+        preparedRef.current = { key: cacheKey, html, url };
+        setView(url === '' ? { html, url: '', status: 'ready' } : { html: '', url, status: 'ready' });
       })
       .catch(() => {
-        if (active && !controller.signal.aborted) setView({ html: '', status: 'failed' });
+        if (active && !controller.signal.aborted) setView({ html: '', url: '', status: 'failed' });
       });
     return () => {
       active = false;
@@ -922,6 +1032,22 @@ export function AnnoHtmlBody(props) {
     };
   }, [content, address, runtime]);
 
+  /**
+   * Drop the cached document and release its object URL.
+   */
+  function releasePrepared() {
+    const prepared = preparedRef.current;
+    preparedRef.current = { key: '', html: '', url: '' };
+    if (prepared.url === '') return;
+    try {
+      URL.revokeObjectURL(prepared.url);
+    } catch {
+      /* already released */
+    }
+  }
+
+  // The cache outlives the per-content effect, so unmounting releases it.
+  React.useEffect(() => () => releasePrepared(), []);
   React.useEffect(() => () => unregister(), []);
 
   if (view.status === 'unsupported') return null;
@@ -939,10 +1065,13 @@ export function AnnoHtmlBody(props) {
     }, t('html.loading'));
   }
   return h('iframe', {
+    // A new document means a new browsing context: remount so the bridge binds
+    // to the frame that actually carries this file.
+    key: view.url === '' ? 'srcdoc' : view.url,
     ref: bindFrame,
     className: 'anno-html-frame',
     sandbox: 'allow-scripts',
-    srcDoc: view.html,
+    ...(view.url === '' ? { srcDoc: view.html } : { src: view.url }),
     title: t('html.frame'),
     onLoad: () => {
       if (runtime && typeof runtime.repaint === 'function') runtime.repaint();

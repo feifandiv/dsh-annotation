@@ -31,6 +31,7 @@ flowchart LR
 | Write a question or an edit request in the note | The closing asks the agent to judge each note by its intent: questions get answers, problems or requested changes get edits |
 | Send with text already in the composer | The typed message and all pending annotations go to the AI as one message (attachments preserved) |
 | Click a numbered dot / highlighted text | Edit or delete that annotation; the number matches the aggregation card |
+| Annotate one document, then switch to another | Nothing is lost: annotations of the same conversation keep accumulating, so one "Send all" sends every one of them; when a batch spans several files, each row names its file |
 
 The message the AI receives looks like this:
 
@@ -56,7 +57,7 @@ The message language follows the current DSH UI language. On a successful send t
 | Assistant reply body in the conversation | Yes (including expanded reasoning) |
 | Markdown / plain text / code previews in the right sidebar | Yes |
 | PDF and Word/PowerPoint-to-PDF text layers in the right sidebar | Yes, where text is selectable |
-| HTML page previews in the right sidebar | Yes (developer tools required) — the plugin registers an annotatable `.html`/`.htm` renderer that outranks the builtin one. The page still runs in an opaque-origin iframe; a bridge injected into the page reads the selection, paints highlights and draws numbered pins. The builtin HTML preview stays selectable in the preview's own implementation menu |
+| HTML page previews in the right sidebar | Yes (developer tools required) — the plugin registers an annotatable `.html`/`.htm` renderer that outranks the builtin one. The page still runs in an opaque-origin iframe; a bridge injected into the page reads the selection, paints highlights and draws numbered pins. The page keeps its own interactions in annotating mode (anchor tables of contents, buttons and its own scripts keep working). The builtin HTML preview stays selectable in the preview's own implementation menu |
 | Excel preview in the right sidebar | No — the grid is not document text |
 | External web pages by URL | No — a genuinely cross-origin page has no injection point |
 | Images, terminal | No |
@@ -89,8 +90,9 @@ Unsupported surfaces are limited by how the host renders them or by cross-origin
 - **Highlights use the CSS Custom Highlight API** (`::highlight()` + `CSS.highlights`), so React-owned text is never mutated and streaming/folding cannot conflict.
 - **Quote anchoring** — each segment stores `exact/prefix/suffix/start`; re-renders resolve it with context scoring. Chat rows are addressed by `data-chat-anchor-key` inside `[data-conversation-session]`; sidebar documents by `data-textpreview-url` / resource address.
 - **Sending** prefers the composer: the prompt is merged into the draft and the host's own send button is clicked, so the host keeps its queue/steer decision and composer attachments ride along; only when no composer is mounted does it fall back to `sessions.scope(sessionId).conversation.send(text)`.
-- **Numbering** — only visible annotations are numbered: chat annotations of the active session plus annotations in the documents currently open, in creation order from 01. Other sessions, unopened documents and sent rows take no number, so a send resets the sequence to 01.
+- **Numbering** — every annotation of the active conversation is numbered: its chat annotations plus the documents annotated in it, in creation order from 01. Other sessions, documents this conversation never touched and sent rows take no number, so a send resets the sequence to 01. A document record remembers the session it was made in, so moving the sidebar to another file keeps the earlier file's unsent annotations in the card (records written before that field existed still belong to the documents open at the time).
 - **HTML previews** register the `@fanfan4589/dsh-annotation/html` document implementation (`priority: 'extension'`, above the builtin HTML renderer). A bridge script inside the frame owns selection extraction, quote re-anchoring, CSS Highlight painting, numbered pins, hit testing and jump; it talks to the parent runtime over `postMessage`. The parent stores only `exact/prefix/suffix/start` and never touches the frame document. Relative `<script src>` and `<link rel=stylesheet>` references are read under the file's own session authority and inlined as data URLs so a local report keeps its styling.
+- **Annotating never costs the page its interactions** — the page loads as a blob document inside the same `sandbox="allow-scripts"` frame the builtin interactive preview uses, which gives it a real URL so `#anchor` tables of contents navigate natively. The bridge inside the frame adds a fallback: if a same-document jump did not happen (or the document fell back to `about:srcdoc`), it scrolls to the target itself and syncs `location.hash`. Only `<a href="#…">` clicks are considered — the page's own clicks, buttons and scripts are never intercepted.
 - **Sent cleanup** — a successful send removes the batch immediately; `cleanupSentAnnotations` prunes legacy leftovers on load.
 - **Persistence** in `localStorage` under `dsh.annotation.v1` (per browser profile, synced across windows via `storage` events).
 

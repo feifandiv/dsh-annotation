@@ -1548,6 +1548,12 @@ function annoCreateRuntime(ctx) {
       else {
         annotation.docKey = payload.docKey;
         if (payload.path) annotation.path = payload.path;
+        // Stamp the conversation, so the batch keeps this annotation after the
+        // sidebar moves to another document. Without it a document record only
+        // exists while its own preview is the open one.
+        if (typeof runtime.state.currentSessionId === 'string' && runtime.state.currentSessionId !== '') {
+          annotation.sessionId = runtime.state.currentSessionId;
+        }
       }
       const normalized = annoNormalizeAnnotation(annotation);
       if (normalized === null) return null;
